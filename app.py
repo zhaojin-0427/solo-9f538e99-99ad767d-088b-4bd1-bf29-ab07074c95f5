@@ -143,6 +143,22 @@ def transaction(conn: sqlite3.Connection):
         conn.execute("COMMIT")
 
 
+@contextmanager
+def read_snapshot(conn: sqlite3.Connection):
+    """Pin one committed tournament state for a whole page load.
+
+    A deferred read transaction: every SELECT inside sees the same committed
+    snapshot, so a page can never mix pre-/post-override data.  In WAL mode
+    readers never block writers, so a slow page load does not stop other
+    referees from reporting results or submitting overrides.
+    """
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        conn.execute("ROLLBACK")
+
+
 def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     app = Flask(__name__, instance_relative_config=True)
     default_db = os.path.join(app.instance_path, "scoreboard.db")
@@ -181,11 +197,9 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def match_by_id(db: sqlite3.Connection, match_id: int) -> dict[str, Any]:
+    def find_match(db: sqlite3.Connection, match_id: int) -> dict[str, Any] | None:
         row = db.execute("SELECT * FROM matches WHERE id = ?", (match_id,)).fetchone()
-        if row is None:
-            abort(404)
-        return dict(row)
+        return dict(row) if row is not None else None
 
     def pair_token(match: dict[str, Any]) -> str:
         return f"{match['team1_id'] or 0}-{match['team2_id'] or 0}"
@@ -377,6 +391,25 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         matches = db.execute("SELECT COUNT(*) AS n FROM matches").fetchone()["n"]
         return {"teams": teams, "matches": matches}
 
+    def tournament_gone(db: sqlite3.Connection) -> bool:
+        return setup_state(db)["teams"] != 8
+
+    def reset_notice_redirect():
+        flash("赛事已重置，所有场次与记录已清空；请查看当前签表或重新录入队名。", "error")
+        return redirect(url_for("setup"))
+
+    def post_commit_redirect(db: sqlite3.Connection, match_id: int, try_no: int):
+        """Back to the match page, unless the tournament was reset after commit."""
+        if tournament_gone(db):
+            flash("提醒：本次结果已入账，但赛事随后被重置，相关记录已清空。", "error")
+            return redirect(url_for("setup"))
+        return redirect(url_for("match_detail", match_id=match_id, **{"try": try_no}))
+
+    def form_error_redirect(match_id: int, try_no: int | None):
+        if try_no is None:
+            return redirect(url_for("bracket"))
+        return redirect(url_for("match_detail", match_id=match_id, **{"try": try_no}))
+
     # -------------------------------------------------------------- app setup
 
     def require_tournament(view):
@@ -384,6 +417,10 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         def wrapper(*args, **kwargs):
             db = get_db()
             if setup_state(db)["teams"] != 8:
+                # First visit to the bracket stays a silent redirect; anything
+                # else (stale form posts, old bookmarks) gets an explanation.
+                if request.method != "GET" or request.path != "/":
+                    flash("赛事已重置或尚未建立，请从当前签表/队名录入页继续。", "error")
                 return redirect(url_for("setup"))
             return view(*args, **kwargs)
 
@@ -496,8 +533,13 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     @require_tournament
     def bracket():
         db = get_db()
-        teams = team_map(db)
-        matches = all_matches(db)
+        with read_snapshot(db):
+            # Re-check inside the snapshot: a reset may have committed after
+            # the decorator's check; never render from a mixed state.
+            if tournament_gone(db):
+                return redirect(url_for("setup"))
+            teams = team_map(db)
+            matches = all_matches(db)
         by_id = {m["id"]: m for m in matches}
         alerts = [m for m in matches if m["status"] in ("stopped", "replay")]
         playable = [m for m in matches if m["status"] in ("ready", "live")]
@@ -520,55 +562,59 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     @require_tournament
     def match_detail(match_id: int):
         db = get_db()
-        match = match_by_id(db, match_id)
-        teams = team_map(db)
         view_try = request.args.get("try", type=int)
-        if view_try is None:
-            view_try = match["try_no"]
-        archived = view_try != match["try_no"]
-
-        if archived:
-            rows = history_for(db, match_id, view_try)
-            if not rows:
-                abort(404)
-            return render_template(
-                "match.html",
-                match=match,
-                teams=teams,
-                view_try=view_try,
-                archived=True,
-                history=rows,
-                decisions=[],
-                can_start=False,
-                can_report=False,
-                can_override=False,
-                can_reopen=False,
-                downstream=[],
-                pair_token=pair_token(match),
-            )
-
-        history = history_for(db, match_id)
-        decisions = decisions_for(db, match_id)
-        both_known = bool(match["team1_id"] and match["team2_id"])
-        can_start = match["status"] == "ready" and both_known
-        can_report = match["status"] in ("ready", "live") and both_known
-        can_override = match["status"] == "completed"
-        can_reopen = match["status"] in ("stopped", "replay") and both_known
-        return render_template(
-            "match.html",
-            match=match,
-            teams=teams,
-            view_try=view_try,
-            archived=False,
-            history=history,
-            decisions=decisions,
-            can_start=can_start,
-            can_report=can_report,
-            can_override=can_override,
-            can_reopen=can_reopen,
-            downstream=downstream_matches(db, match_id),
-            pair_token=pair_token(match),
-        )
+        # Everything the template needs is gathered from one committed
+        # snapshot: the match row, its archives, decisions and downstream
+        # list can never come from different points in time.
+        with read_snapshot(db):
+            match = find_match(db, match_id)
+            context = None
+            if match is not None:
+                teams = team_map(db)
+                if view_try is None:
+                    view_try = match["try_no"]
+                if view_try != match["try_no"]:
+                    rows = history_for(db, match_id, view_try)
+                    if rows:
+                        context = dict(
+                            match=match,
+                            teams=teams,
+                            view_try=view_try,
+                            archived=True,
+                            history=rows,
+                            decisions=[],
+                            can_start=False,
+                            can_report=False,
+                            can_override=False,
+                            can_reopen=False,
+                            downstream=[],
+                            pair_token=pair_token(match),
+                        )
+                else:
+                    history = history_for(db, match_id)
+                    decisions = decisions_for(db, match_id)
+                    both_known = bool(match["team1_id"] and match["team2_id"])
+                    context = dict(
+                        match=match,
+                        teams=teams,
+                        view_try=view_try,
+                        archived=False,
+                        history=history,
+                        decisions=decisions,
+                        can_start=match["status"] == "ready" and both_known,
+                        can_report=match["status"] in ("ready", "live") and both_known,
+                        can_override=match["status"] == "completed",
+                        can_reopen=match["status"] in ("stopped", "replay") and both_known,
+                        downstream=downstream_matches(db, match_id),
+                        pair_token=pair_token(match),
+                    )
+        if match is None:
+            if tournament_gone(db):
+                return reset_notice_redirect()
+            abort(404)
+        if context is None:
+            abort(404)
+        return render_template("match.html", **context)
 
     @app.post("/matches/<int:match_id>/start")
     @require_tournament
@@ -578,7 +624,9 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         redirect_try = None
         try:
             with transaction(db):
-                match = match_by_id(db, match_id)
+                match = find_match(db, match_id)
+                if match is None:
+                    raise UserError("赛事已重置，该场次已不存在；本次开赛未入账。")
                 redirect_try = match["try_no"]
                 if posted_try != match["try_no"]:
                     raise UserError("该报分页已过期（作废场次不能开赛）。")
@@ -598,7 +646,8 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             flash("比赛已开始。", "ok")
         except UserError as exc:
             flash(str(exc), "error")
-        return redirect(url_for("match_detail", match_id=match_id, **{"try": redirect_try}))
+            return form_error_redirect(match_id, redirect_try)
+        return post_commit_redirect(db, match_id, redirect_try)
 
     @app.post("/matches/<int:match_id>/result")
     @require_tournament
@@ -608,7 +657,9 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         redirect_try = None
         try:
             with transaction(db):
-                match = match_by_id(db, match_id)
+                match = find_match(db, match_id)
+                if match is None:
+                    raise UserError("赛事已重置，该场次已不存在；本次报分未入账。")
                 redirect_try = match["try_no"]
                 if posted_try != match["try_no"]:
                     raise UserError(
@@ -635,18 +686,20 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                     reason=f"上游《{match['label']}》产生赛果，晋级路线重算",
                     caused_by=match_id,
                 )
-            names = team_map(db)
-            extra = summarize_affected(affected, names)
-            flash(
-                f"《{match['label']}》赛果已登记：{names[winner]['name']} 胜。"
-                + (" " + extra if extra else ""),
-                "ok",
-            )
+                # Build the feedback inside the transaction so the winner and
+                # affected-match prompts always describe THIS committed
+                # operation, even if the tournament is reset right after.
+                names = team_map(db)
+                extra = summarize_affected(affected, names)
+                message = (
+                    f"《{match['label']}》赛果已登记：{names[winner]['name']} 胜。"
+                    + (" " + extra if extra else "")
+                )
+            flash(message, "ok")
         except UserError as exc:
             flash(str(exc), "error")
-        return redirect(
-            url_for("match_detail", match_id=match_id, **{"try": redirect_try})
-        )
+            return form_error_redirect(match_id, redirect_try)
+        return post_commit_redirect(db, match_id, redirect_try)
 
     @app.post("/matches/<int:match_id>/reopen")
     @require_tournament
@@ -656,7 +709,9 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         redirect_try = None
         try:
             with transaction(db):
-                match = match_by_id(db, match_id)
+                match = find_match(db, match_id)
+                if match is None:
+                    raise UserError("赛事已重置，该场次已不存在；本次重开未入账。")
                 redirect_try = match["try_no"]
                 if posted_try != match["try_no"]:
                     raise UserError("该页属于已作废的历史尝试，不能重开；请使用当前版本。")
@@ -671,36 +726,49 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                     "finished_at = NULL, updated_at = ? WHERE id = ?",
                     (utc_now(), match_id),
                 )
-            flash(f"《{match['label']}》已重开，双方齐整，可以开赛/报分。", "ok")
+                message = f"《{match['label']}》已重开，双方齐整，可以开赛/报分。"
+            flash(message, "ok")
         except UserError as exc:
             flash(str(exc), "error")
-        return redirect(url_for("match_detail", match_id=match_id, **{"try": redirect_try}))
+            return form_error_redirect(match_id, redirect_try)
+        return post_commit_redirect(db, match_id, redirect_try)
 
     @app.route("/matches/<int:match_id>/override", methods=["GET", "POST"])
     @require_tournament
     def override_result(match_id: int):
         db = get_db()
-        match = match_by_id(db, match_id)
-        teams = team_map(db)
-        if match["status"] != "completed":
-            flash("只有已结束且当前有效的场次才能改判。", "error")
-            return redirect(url_for("match_detail", match_id=match_id, **{"try": match["try_no"]}))
-
         if request.method == "GET":
-            return render_template(
-                "override.html",
-                match=match,
-                teams=teams,
-                downstream=downstream_matches(db, match_id),
-                history=history_for(db, match_id),
-                pair_token=pair_token(match),
-            )
+            # Confirmation page: match, teams, downstream and archives all
+            # come from the same committed snapshot.
+            with read_snapshot(db):
+                match = find_match(db, match_id)
+                context = None
+                if match is not None and match["status"] == "completed":
+                    context = dict(
+                        match=match,
+                        teams=team_map(db),
+                        downstream=downstream_matches(db, match_id),
+                        history=history_for(db, match_id),
+                        pair_token=pair_token(match),
+                    )
+            if match is None:
+                if tournament_gone(db):
+                    return reset_notice_redirect()
+                abort(404)
+            if context is None:
+                flash("只有已结束且当前有效的场次才能改判。", "error")
+                return redirect(
+                    url_for("match_detail", match_id=match_id, **{"try": match["try_no"]})
+                )
+            return render_template("override.html", **context)
 
         posted_try = request.form.get("try_no", type=int)
         redirect_try = None
         try:
             with transaction(db):
-                current = match_by_id(db, match_id)
+                current = find_match(db, match_id)
+                if current is None:
+                    raise UserError("赛事已重置，该场次已不存在；本次改判未入账。")
                 redirect_try = current["try_no"]
                 if posted_try != current["try_no"]:
                     raise UserError("该改判页已过期，请重新打开当前场次。")
@@ -750,17 +818,20 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                     caused_by=match_id,
                     is_override=True,
                 )
-            names = team_map(db)
-            extra = summarize_affected(affected, names)
-            flash(
-                f"《{match['label']}》已改判：{names[old_winner]['name']} → "
-                f"{names[new_winner]['name']}。"
-                + (" " + extra if extra else " 下游对阵未变，无需作废。"),
-                "ok",
-            )
+                # Feedback is built from the same transaction's state so the
+                # named winner and affected matches match THIS override.
+                names = team_map(db)
+                extra = summarize_affected(affected, names)
+                message = (
+                    f"《{current['label']}》已改判：{names[old_winner]['name']} → "
+                    f"{names[new_winner]['name']}。"
+                    + (" " + extra if extra else " 下游对阵未变，无需作废。")
+                )
+            flash(message, "ok")
         except UserError as exc:
             flash(str(exc), "error")
-        return redirect(url_for("match_detail", match_id=match_id, **{"try": redirect_try}))
+            return form_error_redirect(match_id, redirect_try)
+        return post_commit_redirect(db, match_id, redirect_try)
 
     def summarize_affected(
         affected: Iterable[dict[str, Any]], names: dict[int, dict[str, Any]]
@@ -782,25 +853,29 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     @require_tournament
     def history():
         db = get_db()
-        names = team_map(db)
-        rows = db.execute(
-            "SELECT h.*, m.label AS match_label, t1.name AS team1_name, "
-            "t2.name AS team2_name, w.name AS winner_name, c.label AS caused_by_label "
-            "FROM attempt_history h "
-            "JOIN matches m ON m.id = h.match_id "
-            "LEFT JOIN teams t1 ON t1.id = h.team1_id "
-            "LEFT JOIN teams t2 ON t2.id = h.team2_id "
-            "LEFT JOIN teams w ON w.id = h.winner_id "
-            "LEFT JOIN matches c ON c.id = h.caused_by_match_id "
-            "ORDER BY h.id DESC"
-        ).fetchall()
-        decisions = db.execute(
-            "SELECT d.*, m.label AS match_label, o.name AS old_name, n.name AS new_name "
-            "FROM decisions d JOIN matches m ON m.id = d.match_id "
-            "LEFT JOIN teams o ON o.id = d.old_winner_id "
-            "LEFT JOIN teams n ON n.id = d.new_winner_id "
-            "ORDER BY d.id DESC"
-        ).fetchall()
+        # Archives and decisions are written in the same transaction, so they
+        # must also be read in one: a decision can never appear without its
+        # archived attempt.
+        with read_snapshot(db):
+            names = team_map(db)
+            rows = db.execute(
+                "SELECT h.*, m.label AS match_label, t1.name AS team1_name, "
+                "t2.name AS team2_name, w.name AS winner_name, c.label AS caused_by_label "
+                "FROM attempt_history h "
+                "JOIN matches m ON m.id = h.match_id "
+                "LEFT JOIN teams t1 ON t1.id = h.team1_id "
+                "LEFT JOIN teams t2 ON t2.id = h.team2_id "
+                "LEFT JOIN teams w ON w.id = h.winner_id "
+                "LEFT JOIN matches c ON c.id = h.caused_by_match_id "
+                "ORDER BY h.id DESC"
+            ).fetchall()
+            decisions = db.execute(
+                "SELECT d.*, m.label AS match_label, o.name AS old_name, n.name AS new_name "
+                "FROM decisions d JOIN matches m ON m.id = d.match_id "
+                "LEFT JOIN teams o ON o.id = d.old_winner_id "
+                "LEFT JOIN teams n ON n.id = d.new_winner_id "
+                "ORDER BY d.id DESC"
+            ).fetchall()
         return render_template("history.html", rows=rows, decisions=decisions, teams=names)
 
     return app
