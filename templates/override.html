@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}改判 {{ match.label }} · 八队单败记分台{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('match_detail', match_id=match.id, **{'try': match.try_no}) }}">← 返回场次</a></p>
+<h1>改判《{{ match.label }}》</h1>
+
+<div class="card">
+  <p>当前第 {{ match.try_no }} 次尝试已结束，胜方为
+    <strong>{{ teams[match.winner_id].name }}</strong>
+    （{{ teams[match.team1_id].name }} vs {{ teams[match.team2_id].name }}）。</p>
+  <p class="warning">改判会立即作废本场当前赛果，并按新胜方重算下游；凡对阵因此改变的已开场次，
+    其原对阵与原赛果一并作废（可在签表与历史页查档）。</p>
+
+  <form method="post" action="{{ url_for('override_result', match_id=match.id) }}" class="report-form">
+    <input type="hidden" name="try_no" value="{{ match.try_no }}">
+    <input type="hidden" name="pair_token" value="{{ pair_token }}">
+    <h3>选择新胜方</h3>
+    {% for tid in [match.team1_id, match.team2_id] %}
+      {% if tid != match.winner_id %}
+      <label class="radio">
+        <input type="radio" name="new_winner_id" value="{{ tid }}" required>
+        {{ teams[tid].name }}
+      </label>
+      {% endif %}
+    {% endfor %}
+    <label class="field">
+      <span>改判理由（可选，会显示在存档）</span>
+      <input name="note" maxlength="500" autocomplete="off">
+    </label>
+    <button class="btn danger" type="submit">确认改判并重算签表</button>
+  </form>
+</div>
+
+{% if downstream %}
+<section class="card">
+  <h2>受影响的下游场次</h2>
+  <table>
+    <thead><tr><th>场次</th><th>当前状态</th><th>当前对阵</th></tr></thead>
+    <tbody>
+      {% for d in downstream %}
+      <tr>
+        <td>《{{ d.label }}》</td>
+        <td><span class="badge {{ status_class[d.status] }}">{{ status_label[d.status] }}</span></td>
+        <td>
+          {% if d.team1_id %}{{ teams[d.team1_id].name }}{% else %}待定{% endif %}
+          vs
+          {% if d.team2_id %}{{ teams[d.team2_id].name }}{% else %}待定{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="muted">已开场/已结束的下游场次若对阵改变，将自动转成“待重赛（需重开）”或“停赛（缺队）”。</p>
+</section>
+{% endif %}
+{% endblock %}

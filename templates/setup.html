@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}录入队名 · 八队单败记分台{% endblock %}
+{% block content %}
+<h1>建立八队单败签表</h1>
+<p class="muted">按固定签表：QF1 1–8 / QF2 4–5 / QF3 3–6 / QF4 2–7，半决赛 QF1×QF2、QF3×QF4，最后决赛。</p>
+<form method="post" action="{{ url_for('setup') }}" class="card form-card">
+  <div class="seed-grid">
+    {% for i in range(1, 9) %}
+    <label class="field">
+      <span>种子 {{ i }}{% if i <= 4 %}（首轮对种子 {{ 9 - i }}）{% endif %}</span>
+      <input name="team{{ i }}" value="{{ names[i-1] }}" maxlength="60" required autocomplete="off">
+    </label>
+    {% endfor %}
+  </div>
+  <div class="actions">
+    <button class="btn primary" type="submit">生成签表</button>
+  </div>
+</form>
+{% if state.teams %}
+<p class="muted">当前已存在赛事（{{ state.teams }} 队 / {{ state.matches }} 场）。如需重建请
+  <a href="{{ url_for('bracket') }}">返回签表</a>并使用重置。</p>
+{% endif %}
+{% endblock %}

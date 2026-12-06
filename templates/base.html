@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}八队单败记分台{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><a href="{{ url_for('bracket') }}">八队单败记分台</a></div>
+  <nav>
+    <a href="{{ url_for('bracket') }}">签表</a>
+    <a href="{{ url_for('history') }}">改判与作废记录</a>
+    <a href="{{ url_for('setup') }}">录入/重置</a>
+  </nav>
+</header>
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% if messages %}
+  <div class="flashes">
+    {% for category, message in messages %}
+    <div class="flash {{ category }}">{{ message }}</div>
+    {% endfor %}
+  </div>
+  {% endif %}
+{% endwith %}
+<main>
+{% block content %}{% endblock %}
+</main>
+<footer class="muted">作废场次的原报分页永久只读；重赛必须双方齐整后手动重开。</footer>
+</body>
+</html>

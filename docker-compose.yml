@@ -1,0 +1,15 @@
+services:
+  scoreboard:
+    build: .
+    container_name: bracket-scoreboard
+    ports:
+      - "8000:8000"
+    environment:
+      SECRET_KEY: ${SECRET_KEY:-change-me-before-production}
+      DATABASE_PATH: /data/scoreboard.db
+    volumes:
+      - scoreboard-data:/data
+    restart: unless-stopped
+
+volumes:
+  scoreboard-data:

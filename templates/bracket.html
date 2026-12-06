@@ -1,0 +1,103 @@
+{% extends "base.html" %}
+{% block title %}签表 · 八队单败记分台{% endblock %}
+{% block content %}
+<h1>签表</h1>
+
+{% if alerts %}
+<section class="alert-panel">
+  <h2>需要裁判处理</h2>
+  <ul>
+    {% for m in alerts %}
+    <li>
+      <span class="badge {{ status_class[m.status] }}">{{ status_label[m.status] }}</span>
+      <a href="{{ url_for('match_detail', match_id=m.id, **{'try': m.try_no}) }}">《{{ m.label }}》</a>
+      {% if m.status == 'replay' %}
+        — 原赛果已作废，双方齐整，<strong>需手动重开</strong>后重赛。
+      {% else %}
+        — 原赛果已作废，但缺队，<strong>不能重开</strong>，等待上游完成。
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+{% if playable %}
+<section class="alert-panel playable">
+  <h2>可以开赛 / 可报分</h2>
+  <ul>
+    {% for m in playable %}
+    <li>
+      <span class="badge {{ status_class[m.status] }}">{{ status_label[m.status] }}</span>
+      <a href="{{ url_for('match_detail', match_id=m.id, **{'try': m.try_no}) }}">《{{ m.label }}》</a>
+      {% if m.team1_id %}{{ teams[m.team1_id].name }}{% else %}待定{% endif %}
+      vs
+      {% if m.team2_id %}{{ teams[m.team2_id].name }}{% else %}待定{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<div class="bracket">
+  {% for rnd in ['QF', 'SF', 'F'] %}
+  <section class="round">
+    <h2>{{ round_title[rnd] }}</h2>
+    {% for m in by_round[rnd] %}
+    <article class="match-card {{ status_class[m.status] }}" id="match-{{ m.id }}">
+      <div class="match-head">
+        <span class="label">{{ m.label }}</span>
+        <span class="badge {{ status_class[m.status] }}">{{ status_label[m.status] }}</span>
+        {% if m.changed_by_override %}<span class="badge override">改判相关</span>{% endif %}
+        {% if m.try_no > 1 %}<span class="badge try">第 {{ m.try_no }} 次尝试</span>{% endif %}
+      </div>
+      <div class="sides">
+        <div class="side {% if m.winner_id and m.winner_id == m.team1_id %}winner{% endif %}">
+          {% if m.team1_id %}{{ teams[m.team1_id].name }}{% else %}<span class="tbd">待定</span>{% endif %}
+        </div>
+        <div class="vs">vs</div>
+        <div class="side {% if m.winner_id and m.winner_id == m.team2_id %}winner{% endif %}">
+          {% if m.team2_id %}{{ teams[m.team2_id].name }}{% else %}<span class="tbd">待定</span>{% endif %}
+        </div>
+      </div>
+      {% if m.result_note %}<div class="note">备注：{{ m.result_note }}</div>{% endif %}
+      <div class="match-foot">
+        <a href="{{ url_for('match_detail', match_id=m.id, **{'try': m.try_no}) }}">进入场次</a>
+        {% if m.status == 'completed' %}
+        · <a href="{{ url_for('override_result', match_id=m.id) }}">改判</a>
+        {% endif %}
+        {% if m.status in ('stopped', 'replay') %}
+        · <a href="{{ url_for('match_detail', match_id=m.id, **{'try': m.try_no}) }}">处理停赛/重赛</a>
+        {% endif %}
+      </div>
+    </article>
+    {% endfor %}
+  </section>
+  {% endfor %}
+</div>
+
+{# Cross-bracket links show where each winner feeds. #}
+<section class="card source-map">
+  <h2>晋级来源</h2>
+  <table>
+    <thead><tr><th>场次</th><th>来源</th></tr></thead>
+    <tbody>
+      {% for m in matches %}
+      <tr>
+        <td>{{ m.label }}</td>
+        <td>
+          {% if m.source1_id %}
+            {{ by_id[m.source1_id].label }} 胜方 × {{ by_id[m.source2_id].label }} 胜方
+          {% else %}固定签表{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<form method="post" action="{{ url_for('reset') }}" class="reset-form" onsubmit="return confirm('确认清空赛事、所有赛果和改判记录？');">
+  <input type="hidden" name="confirm" value="yes">
+  <button class="btn danger" type="submit">重置赛事</button>
+</form>
+{% endblock %}
